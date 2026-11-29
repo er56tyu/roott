@@ -329,6 +329,17 @@ textarea{resize:vertical;min-height:70px;font-family:var(--mono);font-size:12.5p
             <div class="cmd-choices" id="cmd-choices"></div>
           </div>
           <div class="field">
+            <label>How many records</label>
+            <div class="cmd-choices" id="cmd-limit">
+              <button class="cmd-choice" onclick="pickLimit('50')"><div class="t">50</div><div class="d">Quick sample</div></button>
+              <button class="cmd-choice" onclick="pickLimit('200')"><div class="t">200</div><div class="d">Default</div></button>
+              <button class="cmd-choice" onclick="pickLimit('500')"><div class="t">500</div><div class="d">Larger batch</div></button>
+              <button class="cmd-choice" onclick="pickLimit('all')"><div class="t">All</div><div class="d">Everything (no cap)</div></button>
+            </div>
+            <input type="number" id="cmd-count" min="1" placeholder="Custom count, or leave empty for default">
+            <div class="hint">Applies to SMS, gallery and other record dumps.</div>
+          </div>
+          <div class="field">
             <label>Parameters <span style="color:var(--fg3);font-weight:400">(optional)</span></label>
             <input type="text" id="cmd-params" placeholder='{"count": "20"}'>
             <div class="hint">JSON object merged into the command payload.</div>
@@ -447,7 +458,7 @@ const COMMANDS = [
   { id:'discovery', name:'Full discovery', desc:'Everything at once' },
 ];
 
-let state = { devices: [], selected: null, command: 'contacts', tab: 'overview' };
+let state = { devices: [], selected: null, command: 'contacts', tab: 'overview', limit: '' };
 let timer = null;
 
 /* ── helpers ─────────────────────────────────────────── */
@@ -577,6 +588,23 @@ function pickCommand(id){
   renderCommandChoices();
 }
 
+function pickLimit(value){
+  state.limit = value;
+  const box = $('#cmd-count');
+  if(box) box.value = (value === 'all') ? '' : value;
+  renderLimitChoices();
+}
+
+function renderLimitChoices(){
+  document.querySelectorAll('#cmd-limit .cmd-choice').forEach(el => {
+    const label = el.querySelector('.t').textContent.trim().toLowerCase();
+    const chosen = (state.limit === 'all')
+      ? label === 'all'
+      : label === String(state.limit);
+    el.classList.toggle('sel', chosen);
+  });
+}
+
 function renderDeviceSelect(){
   const sel = $('#cmd-device');
   if(!sel) return;
@@ -607,6 +635,21 @@ async function sendCommand(){
     try { JSON.parse(params); }
     catch { fb.innerHTML = '<div class="notice err"><span>✕</span><div>Parameters are not valid JSON.</div></div>';
             btn.disabled = false; btn.textContent = 'Send command'; return; }
+  }
+
+  // The record cap rides along as {"count": ...}; without it the device uses
+  // its own default. "all" means no cap at all.
+  const countBox = $('#cmd-count');
+  const countValue = countBox ? countBox.value.trim() : '';
+  const limit = state.limit || countValue;
+  if(limit){
+    let merged = {};
+    if(params){ try { merged = JSON.parse(params) || {}; } catch { merged = {}; } }
+    if(typeof merged !== 'object' || merged === null) merged = {};
+    if(merged.count === undefined && merged.limit === undefined && merged.more === undefined){
+      merged.count = limit;
+    }
+    params = JSON.stringify(merged);
   }
 
   try{

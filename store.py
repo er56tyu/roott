@@ -427,11 +427,44 @@ def queue_command(device_key: str, command: str, params: Optional[str] = None) -
         return int(cur.lastrowid)
 
 
+def _encode_limit(command: str, params: Optional[str]) -> str:
+    """Fold an operator-supplied record count into the delivered command.
+
+    The implant's HTTP channel only carries a bare command string (see
+    ``sp0.e``), so ``params`` never reaches the device. The implant's
+    ``labTrim`` helper therefore reads an optional ``#<count>`` suffix, where
+    ``#0`` means "everything". Anything unparseable is dropped, leaving the
+    command untouched.
+    """
+    if not params:
+        return command
+    try:
+        raw = json.loads(params)
+    except (TypeError, ValueError):
+        return command
+    if not isinstance(raw, dict):
+        return command
+    if "#" in command:
+        return command
+    value = raw.get("count", raw.get("limit", raw.get("more")))
+    if value is None:
+        return command
+    if isinstance(value, str) and value.strip().lower() in ("all", "everything", "*", "inf", "max"):
+        return f"{command}#0"
+    try:
+        count = int(str(value).strip())
+    except (TypeError, ValueError):
+        return command
+    if count <= 0:
+        return f"{command}#0"
+    return f"{command}#{count}"
+
+
 def claim_pending_commands(device_key: str) -> list[str]:
     """Return and mark-sent every queued command for a device."""
     with db() as conn:
         rows = conn.execute(
-            "SELECT id, command FROM commands"
+            "SELECT id, command, params FROM commands"
             " WHERE device_key = ? AND status = 'pending' ORDER BY id",
             (device_key,),
         ).fetchall()
@@ -441,7 +474,7 @@ def claim_pending_commands(device_key: str) -> list[str]:
                 "UPDATE commands SET status = 'sent', sent_at = ? WHERE id = ?",
                 (now, row["id"]),
             )
-    return [row["command"] for row in rows]
+    return [_encode_limit(row["command"], row["params"]) for row in rows]
 
 
 def expire_stale_commands(minutes: int = 15) -> int:
