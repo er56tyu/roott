@@ -509,6 +509,89 @@ Final build: `WhiteAesther_count.apk` (sha256
 same package `com.VexR.app`, `versionCode` 3, signed with `lab_keystore.jks` so
 it installs over the previous build.
 
+## Part 8 — Why the count build would not install (solved)
+
+### Symptom
+
+`adb install` / the package installer rejected the rebuilt APK with
+`There was a problem parsing the package`. The previous build
+(`WhiteAesther_count.apk`) installed fine on the same handset.
+
+### What was actually compared
+
+Byte-level diff of the two APKs ruled out every signature hypothesis:
+
+| property | `WhiteAesther_count.apk` (installs) | rebuilt APK (rejected) |
+| --- | --- | --- |
+| v1 scheme | false | false |
+| v2 scheme | true | true |
+| v3 scheme | true | true |
+| certificate SHA-256 | `647fc7dd…` | `647fc7dd…` |
+| `AndroidManifest.xml` | `sha256 db78a990…` | `sha256 db78a990…` (identical) |
+| `resources.arsc` | `sha256 ef594a7f…` | `sha256 ef594a7f…` (identical) |
+| DEX classes | 3191 | 3191 (`labTrim` present, `if-ltz`) |
+
+The signature, certificate, manifest and resources were all already correct,
+so "sign it harder" was never the fix. The only structural difference was
+**ZIP alignment of the uncompressed entries**:
+
+```
+count.apk   lib/*/libvexr_native.so   data_offset % 4096 = 0     (all four)
+rebuilt     lib/*/libvexr_native.so   data_offset % 4096 = 517, 876, 2667, 560
+count.apk   resources.arsc            data_offset %    4 = 0
+rebuilt     resources.arsc            data_offset %    4 = 1
+```
+
+### Cause
+
+The rebuild in the previous session ran `apktool b` and then signed the output
+with `apksigner` directly, skipping `zipalign`. `apktool b` writes the stored
+(uncompressed) entries — the four native libraries and `resources.arsc` — at
+arbitrary offsets. Modern Android (API 30+ for `resources.arsc`, and the 16 KB
+page requirement enforced from Android 15, with 16 KB devices already shipping)
+requires those entries to be aligned, and the package parser refuses the whole
+APK when they are not. The official pipeline in this repo has always signed
+with `uber-apk-signer`, which runs `zipalign` before signing; that is why every
+earlier build was aligned and installed.
+
+### Fix
+
+Rebuild and sign through the official pipeline, which aligns first:
+
+```bash
+/home/arsham/bin/apktool b /tmp/opencode/vexr_decode/decoded \
+    -o /tmp/opencode/vexr_decode/WhiteAesther_fixed_raw.apk
+java -jar /home/arsham/bin/uber-apk-signer.jar \
+    -a /tmp/opencode/vexr_decode/WhiteAesther_fixed_raw.apk \
+    --ks lab_keystore.jks --ksAlias labkey \
+    --ksPass labpass123 --ksKeyPass labpass123 --allowResign --overwrite
+```
+
+`uber-apk-signer` reports `zipalign success` then `sign success`, and verify
+reports `zipalign verified` + `signature verified [v2, v3]`.
+
+### Verification
+
+Alignment of the rebuilt APK is now byte-for-byte identical to the build that
+installs (`offset % 16384`, `% 4096`, `% 4`):
+
+| entry | `count.apk` | rebuilt |
+| --- | --- | --- |
+| `lib/x86_64/libvexr_native.so` | `12288, 0, 0` | `12288, 0, 0` |
+| `lib/x86/libvexr_native.so` | `8192, 0, 0` | `8192, 0, 0` |
+| `lib/armeabi-v7a/libvexr_native.so` | `12288, 0, 0` | `12288, 0, 0` |
+| `lib/arm64-v8a/libvexr_native.so` | `0, 0, 0` | `0, 0, 0` |
+| `resources.arsc` | `4304, 208, 0` | `4304, 208, 0` |
+
+`AndroidManifest.xml` and `resources.arsc` are also byte-identical to
+`WhiteAesther_count.apk`, and `labTrim` decompiles to `if-ltz v2, +018h` in the
+final DEX, so the inverted-branch bug from the previous session stays fixed.
+
+Final build: `WhiteAesther_fixed.apk` (sha256
+`04aac0a005ea155c399d9bdb2e1ce77518bc81c2981e0407f8f6c9255de7b13b`),
+same package `com.VexR.app`, `versionCode` 3, same certificate, aligned and
+signed v2/v3.
+
 ---
 
 ## Architecture
@@ -557,6 +640,12 @@ java -jar /home/arsham/bin/uber-apk-signer.jar --apks /tmp/build/out.apk \
     --ks lab_keystore.jks --ksAlias labkey \
     --ksPass labpass123 --ksKeyPass labpass123 --allowResign --overwrite
 ```
+
+**Never sign with `apksigner` alone.** `apktool b` does not align the stored
+entries (`lib/*.so`, `resources.arsc`); signing without `zipalign` produces an
+APK the modern package parser rejects with *There was a problem parsing the
+package*. Always let `uber-apk-signer` align, then sign (it runs `zipalign`
+internally). See Part 8.
 
 Signing certificate: `647fc7dd10997829a140f3a14ed60bd5593f3253766c0b521da7bb5bd575c26e`
 
