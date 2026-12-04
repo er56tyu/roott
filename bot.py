@@ -28,7 +28,7 @@ from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
     BufferedInputFile,
@@ -36,6 +36,7 @@ from aiogram.types import (
     ErrorEvent,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputRichMessage,
     KeyboardButton,
     Message,
     ReplyKeyboardMarkup,
@@ -279,40 +280,91 @@ def size(value: int | float | None) -> str:
     return f"{n / (1024 * 1024):.1f} MB"
 
 
-def stats_text(stats: dict[str, Any]) -> str:
+# ---------------------------------------------------------------------------
+# Rich messages (Bot API 10.1 sendRichMessage)
+#
+# Every screen is a small rich document: a heading, an optional table or list,
+# and a dimmed footer for hints. The content is right-to-left Persian, so
+# is_rtl is set on every send. rich_to_html() degrades the same document to the
+# classic inline tags for servers or clients that cannot render rich content.
+# ---------------------------------------------------------------------------
+
+_HEADING_RE = re.compile(r"<h[1-6][^>]*>(.*?)</h[1-6]>", re.S)
+
+
+def rich(html_text: str) -> InputRichMessage:
+    """A right-to-left rich message built from an HTML fragment."""
+    return InputRichMessage(html=html_text, is_rtl=True)
+
+
+def rich_to_html(value: str) -> str:
+    """Flatten a rich document to the classic Telegram HTML subset.
+
+    Headings, lists, tables and collapsible sections have no legacy
+    equivalent, so they are collapsed to a readable flat shape. Only used as a
+    fallback when the server refuses sendRichMessage.
+    """
+    text = _HEADING_RE.sub(r"<b>\1</b>\n", value)
+    text = text.replace("<br/>", "\n").replace("<br>", "\n")
+    # collapsible sections: keep the summary as a bold line, drop the tags
+    text = re.sub(r"</?details[^>]*>", "", text)
+    text = re.sub(r"<summary>(.*?)</summary>", r"<b>\1</b>\n", text, flags=re.S)
+    # tables: join cells with a separator, one row per line
+    text = text.replace("<li>", "• ")
+    text = re.sub(r"</t[dh]>", " · ", text)
+    text = re.sub(r"<t[dh][^>]*>", "", text)
+    text = re.sub(r"</(?:li|p|tr|ul|ol|table|footer)>", "\n", text)
+    text = re.sub(r"</?(?:ul|ol|table|tr|footer|p)[^>]*>", "", text)
+    text = re.sub(r"[ \t]*·[ \t]*(?=\n)", "", text)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def stats_view(
+    stats: dict[str, Any],
+) -> tuple[InputRichMessage, InlineKeyboardMarkup | None]:
     return (
-        "📊 <b>وضعیت سرور</b>\n\n"
-        f"🟢 آنلاین: {stats.get('online', 0)} از {stats.get('devices', 0)}\n"
-        f"📡 بیکن‌ها: {stats.get('beacons', 0)}\n"
-        f"📁 فایل‌ها: {stats.get('artifacts', 0)}\n"
-        f"⏳ در انتظار: {stats.get('commands_pending', 0)}\n"
-        f"✅ تکمیل‌شده: {stats.get('commands_completed', 0)}"
+        rich(
+            "<h2>📊 وضعیت سرور</h2>"
+            "<table bordered striped>"
+            f"<tr><td>🟢 آنلاین</td><td>{stats.get('online', 0)} از {stats.get('devices', 0)}</td></tr>"
+            f"<tr><td>📡 بیکن‌ها</td><td>{stats.get('beacons', 0)}</td></tr>"
+            f"<tr><td>📁 فایل‌ها</td><td>{stats.get('artifacts', 0)}</td></tr>"
+            f"<tr><td>⏳ در انتظار</td><td>{stats.get('commands_pending', 0)}</td></tr>"
+            f"<tr><td>✅ تکمیل‌شده</td><td>{stats.get('commands_completed', 0)}</td></tr>"
+            "</table>"
+        ),
+        None,
     )
 
 
 def devices_view(
     devices: list[dict[str, Any]],
-) -> tuple[str, InlineKeyboardMarkup | None]:
+) -> tuple[InputRichMessage, InlineKeyboardMarkup | None]:
     if not devices:
         return (
-            "📱 <b>هیچ دستگاهی وصل نیست.</b>\n\n"
-            "اپلیکیشن lab را روی گوشی باز کن؛ هر ۳۰ ثانیه بیکن می‌زند.",
+            rich(
+                "<h2>📱 دستگاه‌ها</h2>"
+                "<p>هیچ دستگاهی وصل نیست.</p>"
+                "<footer>اپلیکیشن lab را روی گوشی باز کن؛ هر ۳۰ ثانیه بیکن می‌زند.</footer>"
+            ),
             None,
         )
 
-    blocks: list[str] = []
-    rows: list[list[InlineKeyboardButton]] = []
+    rows: list[str] = []
+    buttons: list[list[InlineKeyboardButton]] = []
     for device in devices:
         online = bool(device.get("online"))
         dot = "🟢" if online else "🔴"
-        state = "آنلاین" if online else "آفلاین"
-        blocks.append(
-            f"{dot} <b>{esc(device.get('model') or 'ناشناس')}</b> · "
-            f"{esc(device.get('manufacturer'))}\n"
-            f"{state} · آخرین ارتباط {ago(device.get('last_seen'))}"
+        model = esc(device.get("model") or "ناشناس")
+        rows.append(
+            f"<tr><td>{dot} {model}</td>"
+            f"<td>{'آنلاین' if online else 'آفلاین'}</td>"
+            f"<td>{ago(device.get('last_seen'))}</td></tr>"
         )
         label = (device.get("model") or "ناشناس")[:40]
-        rows.append(
+        buttons.append(
             [
                 InlineKeyboardButton(
                     text=f"{dot} {label}",
@@ -321,65 +373,90 @@ def devices_view(
             ]
         )
 
-    text = f"📱 <b>دستگاه‌ها</b> ({len(devices)})\n\n" + "\n\n".join(blocks)
-    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+    doc = rich(
+        f"<h2>📱 دستگاه‌ها ({len(devices)})</h2>"
+        "<table bordered striped>"
+        "<tr><th>دستگاه</th><th>وضعیت</th><th>آخرین ارتباط</th></tr>"
+        + "".join(rows)
+        + "</table>"
+    )
+    return doc, InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
-def device_card(payload: dict[str, Any]) -> str:
+def device_card(payload: dict[str, Any], key: str | None = None) -> InputRichMessage:
     device = payload.get("device") or {}
     online = bool(device.get("online"))
-    lines = [
-        f"📱 <b>{esc(device.get('model') or 'ناشناس')}</b>",
-        f"{esc(device.get('manufacturer'))} · Android {esc(device.get('android_ver'))}",
-        "",
-        f"{'🟢' if online else '🔴'} {'آنلاین' if online else 'آفلاین'}"
-        f" · آخرین ارتباط {ago(device.get('last_seen'))}",
-        f"📡 بیکن {device.get('beacons', 0)}"
-        f" · 📁 فایل {device.get('artifacts', 0)}"
-        f" · ⏳ در انتظار {device.get('commands_pending', 0)}",
+    model = esc(device.get("model") or "ناشناس")
+    status = "🟢 آنلاین" if online else "🔴 آفلاین"
+    current_limit = LIMITS.get(limit_for(key or ""), "کل")
+
+    parts = [
+        f"<h2>📱 {model}</h2>",
+        f"<p>{esc(device.get('manufacturer'))} · Android {esc(device.get('android_ver'))}"
+        f" · {status} · آخرین ارتباط {ago(device.get('last_seen'))}</p>",
+        "<table bordered striped>"
+        f"<tr><td>📡 بیکن</td><td>{device.get('beacons', 0)}</td></tr>"
+        f"<tr><td>📁 فایل</td><td>{device.get('artifacts', 0)}</td></tr>"
+        f"<tr><td>⏳ در انتظار</td><td>{device.get('commands_pending', 0)}</td></tr>"
+        f"<tr><td>🔢 تعداد هر دامپ</td><td>{current_limit}</td></tr>"
+        "</table>",
     ]
 
     beacons = payload.get("beacons") or []
     if beacons:
         last = beacons[0]
-        lines.append(
-            f"آخرین بیکن: {esc(last.get('action'))} · {esc(last.get('transport'))}"
+        parts.append(
+            f"<footer>آخرین بیکن: {esc(last.get('action'))} · {esc(last.get('transport'))}</footer>"
         )
 
-    lines.append("")
     commands = payload.get("commands") or []
     if commands:
-        lines.append("<b>آخرین دستورها</b>")
+        parts.append("<h3>آخرین دستورها</h3>")
+        rows = []
         for command in commands[:5]:
-            status = STATUS.get(command.get("status"), esc(command.get("status")))
-            lines.append(
-                f"• {esc(command.get('command'))} — {status}"
-                f" · {ago(command.get('created_at'))}"
+            status_label = STATUS.get(
+                command.get("status"), esc(command.get("status"))
             )
+            rows.append(
+                f"<tr><td>{esc(command.get('command'))}</td>"
+                f"<td>{status_label}</td>"
+                f"<td>{ago(command.get('created_at'))}</td></tr>"
+            )
+        parts.append(
+            "<table bordered striped>"
+            "<tr><th>دستور</th><th>وضعیت</th><th>زمان</th></tr>"
+            + "".join(rows)
+            + "</table>"
+        )
     else:
-        lines.append("دستوری ثبت نشده.")
-    return "\n".join(lines)
+        parts.append("<footer>دستوری ثبت نشده.</footer>")
+
+    return rich("".join(parts))
 
 
 def files_view(
     items: list[dict[str, Any]],
-) -> tuple[str, InlineKeyboardMarkup | None]:
+) -> tuple[InputRichMessage, InlineKeyboardMarkup | None]:
     if not items:
         return (
-            "📁 <b>هنوز فایلی نیامده.</b>\n\n"
-            "نتیجهٔ هر دستور به‌صورت فایل برمی‌گردد و اینجا ظاهر می‌شود.",
+            rich(
+                "<h2>📁 فایل‌ها</h2>"
+                "<p>هنوز فایلی نیامده.</p>"
+                "<footer>نتیجهٔ هر دستور به‌صورت فایل برمی‌گردد و اینجا ظاهر می‌شود.</footer>"
+            ),
             None,
         )
 
-    blocks: list[str] = []
-    rows: list[list[InlineKeyboardButton]] = []
+    rows: list[str] = []
+    buttons: list[list[InlineKeyboardButton]] = []
     for item in items:
         name = item.get("filename") or f"artifact_{item.get('id')}"
-        blocks.append(
-            f"• {esc(name)} · {size(item.get('size_bytes'))}"
-            f" · {ago(item.get('received_at'))}"
-        )
         rows.append(
+            f"<tr><td>{esc(name)}</td>"
+            f"<td>{size(item.get('size_bytes'))}</td>"
+            f"<td>{ago(item.get('received_at'))}</td></tr>"
+        )
+        buttons.append(
             [
                 InlineKeyboardButton(
                     text=f"📄 {name[:40]}",
@@ -388,8 +465,14 @@ def files_view(
             ]
         )
 
-    text = f"📁 <b>آخرین فایل‌ها</b> ({len(items)})\n\n" + "\n".join(blocks)
-    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+    doc = rich(
+        f"<h2>📁 فایل‌ها ({len(items)})</h2>"
+        "<table bordered striped>"
+        "<tr><th>نام</th><th>حجم</th><th>زمان</th></tr>"
+        + "".join(rows)
+        + "</table>"
+    )
+    return doc, InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
 # Selected record cap per device, e.g. {"abc123": "all"}. Defaults to "all" so
@@ -458,18 +541,22 @@ def is_photo(name: str, content_type: str, size_bytes: int) -> bool:
     return name.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))
 
 
-START_TEXT = (
-    "🤖 <b>VexR Lab C2</b>\n\n"
-    "از دکمه‌های پایین استفاده کن، یا:\n\n"
-    "/stats — وضعیت سرور\n"
-    "/devices — لیست دستگاه‌ها\n"
-    "/files — آخرین فایل‌ها\n"
-    "/token — توکن ورود داشبورد\n"
-    "/arise — مدیریت دسترسی (مالک)\n\n"
-    "دستور مستقیم:\n"
-    "/cmd &lt;device_key&gt; &lt;command&gt;\n"
-    "/get &lt;artifact_id&gt;"
-)
+def start_view() -> InputRichMessage:
+    return rich(
+        "<h1>🤖 VexR Lab C2</h1>"
+        "<p>از دکمه‌های پایین استفاده کن، یا یکی از دستورها:</p>"
+        "<table bordered striped>"
+        "<tr><td>📊 <code>/stats</code></td><td>وضعیت سرور</td></tr>"
+        "<tr><td>📱 <code>/devices</code></td><td>لیست دستگاه‌ها</td></tr>"
+        "<tr><td>📁 <code>/files</code></td><td>آخرین فایل‌ها</td></tr>"
+        "<tr><td>🔑 <code>/token</code></td><td>توکن ورود داشبورد</td></tr>"
+        "<tr><td>👥 <code>/arise</code></td><td>مدیریت دسترسی (مالک)</td></tr>"
+        "</table>"
+        "<details><summary>دستورهای مستقیم</summary>"
+        "<p><code>/cmd &lt;device_key&gt; &lt;command&gt;</code> — فرستادن دستور</p>"
+        "<p><code>/get &lt;artifact_id&gt;</code> — دریافت فایل</p>"
+        "</details>"
+    )
 
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
     keyboard=[
@@ -551,14 +638,70 @@ async def on_error(event: ErrorEvent) -> bool:
     return True
 
 
-async def safe_edit(
-    message: Message, text: str, markup: InlineKeyboardMarkup | None = None
+def _html_chunks(value: str, limit: int = 4000) -> list[str]:
+    """Flatten a rich document and split it under the legacy 4096-char cap."""
+    text = rich_to_html(value)
+    if len(text) <= limit:
+        return [text]
+    chunks: list[str] = []
+    rest = text
+    while len(rest) > limit:
+        cut = rest.rfind("\n", 0, limit)
+        if cut < limit // 2:
+            cut = rest.rfind(" ", 0, limit)
+        if cut < limit // 2:
+            cut = limit
+        piece = rest[:cut].strip()
+        if piece:
+            chunks.append(piece)
+        rest = rest[cut:].strip()
+    if rest:
+        chunks.append(rest)
+    return chunks
+
+
+async def answer_rich(
+    message: Message,
+    rich_message: InputRichMessage,
+    markup: InlineKeyboardMarkup | None = None,
 ) -> None:
+    """Send a rich message, falling back to classic HTML if the server refuses it."""
     try:
-        await message.edit_text(text, reply_markup=markup)
+        await message.answer_rich(rich_message, reply_markup=markup)
+    except TelegramAPIError as exc:
+        log.warning("rich send refused (%s); falling back to HTML", exc)
+        for index, chunk in enumerate(_html_chunks(rich_message.html or "")):
+            await message.answer(
+                chunk, reply_markup=markup if index == 0 else None
+            )
+
+
+async def edit_rich(
+    message: Message,
+    rich_message: InputRichMessage,
+    markup: InlineKeyboardMarkup | None = None,
+) -> None:
+    """Edit a message into a rich document, degrading to HTML when needed."""
+    try:
+        await message.edit_text(
+            rich_message=rich_message, reply_markup=markup, parse_mode=None
+        )
+        return
+    except TelegramBadRequest as exc:
+        if "not modified" in str(exc):
+            return
+        log.warning("rich edit refused (%s); falling back to HTML", exc)
+    except TelegramAPIError as exc:
+        log.warning("rich edit refused (%s); falling back to HTML", exc)
+
+    chunks = _html_chunks(rich_message.html or "")
+    try:
+        await message.edit_text(chunks[0], reply_markup=markup)
     except TelegramBadRequest as exc:
         if "not modified" not in str(exc):
             raise
+    for chunk in chunks[1:]:
+        await message.answer(chunk)
 
 
 async def send_artifact(message: Message, c2: C2Client, artifact_id: int) -> None:
@@ -578,7 +721,7 @@ async def send_artifact(message: Message, c2: C2Client, artifact_id: int) -> Non
 
 @dp.message(CommandStart())
 async def on_start(message: Message) -> None:
-    await message.answer(START_TEXT, reply_markup=MAIN_KEYBOARD)
+    await answer_rich(message, start_view(), MAIN_KEYBOARD)
 
 
 @dp.message(Command("token"))
@@ -589,10 +732,13 @@ async def on_token(message: Message, operator_token: str) -> None:
             "<code>VEXR_OPERATOR_TOKEN</code> را بگذار."
         )
         return
-    await message.answer(
-        "🔑 <b>توکن داشبورد</b>\n"
-        f"<code>{esc(operator_token)}</code>\n\n"
-        "در صفحهٔ ورود داشبورد بگذار، بعد این پیام را پاک کن."
+    await answer_rich(
+        message,
+        rich(
+            "<h2>🔑 توکن داشبورد</h2>"
+            f"<p><code>{esc(operator_token)}</code></p>"
+            "<footer>در صفحهٔ ورود داشبورد بگذار، بعد این پیام را پاک کن.</footer>"
+        ),
     )
 
 
@@ -607,17 +753,23 @@ async def on_arise(message: Message, command: CommandObject) -> None:
     args = (command.args or "").strip()
     if not args:
         extra = sorted(ALLOWED_IDS - {OWNER_ID})
-        body = (
-            "\n".join(f"• <code>{i}</code>" for i in extra)
-            if extra
-            else "هیچ‌کس دیگری دسترسی ندارد."
-        )
-        await message.answer(
-            "👥 <b>دسترسی ربات</b>\n"
-            f"مالک: <code>{OWNER_ID}</code>\n\n"
-            f"{body}\n\n"
-            "افزودن: <code>/arise 123456789</code>\n"
-            "حذف: <code>/arise -123456789</code>"
+        if extra:
+            body = "<h3>کاربران مجاز</h3><table bordered striped>" + "".join(
+                f"<tr><td><code>{i}</code></td></tr>" for i in extra
+            ) + "</table>"
+        else:
+            body = "<p>هیچ‌کس دیگری دسترسی ندارد.</p>"
+        await answer_rich(
+            message,
+            rich(
+                "<h2>👥 دسترسی ربات</h2>"
+                f"<p>مالک: <code>{OWNER_ID}</code></p>"
+                f"{body}"
+                "<details><summary>نحوهٔ مدیریت</summary>"
+                "<p>افزودن: <code>/arise 123456789</code></p>"
+                "<p>حذف: <code>/arise -123456789</code></p>"
+                "</details>"
+            ),
         )
         return
 
@@ -665,14 +817,15 @@ async def on_arise(message: Message, command: CommandObject) -> None:
 @dp.message(Command("stats"))
 @dp.message(F.text == BTN_STATS)
 async def on_stats(message: Message, c2: C2Client) -> None:
-    await message.answer(stats_text(await c2.stats()))
+    doc, markup = stats_view(await c2.stats())
+    await answer_rich(message, doc, markup)
 
 
 @dp.message(Command("devices"))
 @dp.message(F.text == BTN_DEVICES)
 async def on_devices(message: Message, c2: C2Client) -> None:
-    text, markup = devices_view(await c2.devices())
-    await message.answer(text, reply_markup=markup)
+    doc, markup = devices_view(await c2.devices())
+    await answer_rich(message, doc, markup)
 
 
 @dp.message(Command("device"))
@@ -683,16 +836,16 @@ async def on_device_direct(
     if not key:
         await message.answer("استفاده: <code>/device &lt;device_key&gt;</code>")
         return
-    await message.answer(
-        device_card(await c2.device(key)), reply_markup=command_keyboard(key)
+    await answer_rich(
+        message, device_card(await c2.device(key), key), command_keyboard(key)
     )
 
 
 @dp.callback_query(F.data == "devs")
 async def on_back(callback: CallbackQuery, c2: C2Client) -> None:
-    text, markup = devices_view(await c2.devices())
+    doc, markup = devices_view(await c2.devices())
     if callback.message is not None:
-        await safe_edit(callback.message, text, markup)
+        await edit_rich(callback.message, doc, markup)
     await callback.answer()
 
 
@@ -700,9 +853,9 @@ async def on_back(callback: CallbackQuery, c2: C2Client) -> None:
 async def on_device(callback: CallbackQuery, c2: C2Client) -> None:
     key = (callback.data or "").split(":", 1)[1]
     if callback.message is not None:
-        await safe_edit(
+        await edit_rich(
             callback.message,
-            device_card(await c2.device(key)),
+            device_card(await c2.device(key), key),
             command_keyboard(key),
         )
     await callback.answer()
@@ -717,12 +870,18 @@ async def on_command(callback: CallbackQuery, c2: C2Client) -> None:
     result = await c2.send_command(key, command, limit_params(key))
     await callback.answer("ثبت شد ✅")
     if callback.message is not None:
-        await callback.message.answer(
-            f"✅ <b>{esc(command)}</b> برای <code>{esc(key)}</code>"
-            f" در صف گذاشته شد (id {result.get('id')}).\n"
-            f"تعداد: {esc(LIMITS.get(limit_for(key), 'کل'))}\n"
-            "با بیکن بعدی به گوشی می‌رسد؛ نتیجه در /files ظاهر می‌شود."
+        await answer_rich(
+            callback.message,
+            rich(
+                f"<h3>✅ {esc(command)}</h3>"
+                f"<p>برای <code>{esc(key)}</code> در صف گذاشته شد (id {result.get('id')}).</p>"
+                "<table bordered striped>"
+                f"<tr><td>تعداد</td><td>{esc(LIMITS.get(limit_for(key), 'کل'))}</td></tr>"
+                "</table>"
+                "<footer>با بیکن بعدی به گوشی می‌رسد؛ نتیجه در /files ظاهر می‌شود.</footer>"
+            ),
         )
+
 
 @dp.callback_query(F.data.startswith("lim:"))
 async def on_limit(callback: CallbackQuery, c2: C2Client) -> None:
@@ -734,9 +893,9 @@ async def on_limit(callback: CallbackQuery, c2: C2Client) -> None:
     save_device_limits()
     await callback.answer(f"تعداد: {LIMITS[value]}")
     if callback.message is not None:
-        await safe_edit(
+        await edit_rich(
             callback.message,
-            device_card(await c2.device(key)),
+            device_card(await c2.device(key), key),
             command_keyboard(key),
         )
 
@@ -762,18 +921,22 @@ async def on_cmd_direct(
         await message.answer(f"دستور ناشناس. مجازها: {allowed}")
         return
     result = await c2.send_command(key, name, params)
-    await message.answer(
-        f"✅ <b>{esc(name)}</b> برای <code>{esc(key)}</code>"
-        + (f" با پارامتر <code>{esc(params)}</code>" if params else "")
-        + f" در صف گذاشته شد (id {result.get('id')})."
+    await answer_rich(
+        message,
+        rich(
+            f"<h3>✅ {esc(name)}</h3>"
+            f"<p>برای <code>{esc(key)}</code>"
+            + (f" با پارامتر <code>{esc(params)}</code>" if params else "")
+            + f" در صف گذاشته شد (id {result.get('id')}).</p>"
+        ),
     )
 
 
 @dp.message(Command("files"))
 @dp.message(F.text == BTN_FILES)
 async def on_files(message: Message, c2: C2Client) -> None:
-    text, markup = files_view(await c2.artifacts())
-    await message.answer(text, reply_markup=markup)
+    doc, markup = files_view(await c2.artifacts())
+    await answer_rich(message, doc, markup)
 
 
 @dp.callback_query(F.data.startswith("file:"))

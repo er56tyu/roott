@@ -3,7 +3,8 @@ uvicorn[standard]
 cryptography
 
 # Telegram operator bot (bot.py)
-aiogram>=3.20
+# >=3.34 is the first release with sendRichMessage / InputRichMessage.
+aiogram>=3.34
 aiohttp-socks>=0.8
 httpx>=0.27
 python-dotenv>=1.0
