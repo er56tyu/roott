@@ -143,6 +143,7 @@ def test_store_and_api() -> None:
     headers = {"X-Auth-Token": TOKEN}
 
     with client:
+        operator = {"X-Auth-Token": server.OPERATOR_TOKEN}
         r = client.post(
             "/panel.php?p=EeILBT",
             headers=headers,
@@ -150,7 +151,11 @@ def test_store_and_api() -> None:
         )
         check("plain beacon accepted", r.status_code == 200, str(r.status_code))
 
-        r = client.post("/api/command", json={"device_key": "dev1", "command": "contacts"})
+        r = client.post(
+            "/api/command",
+            headers=operator,
+            json={"device_key": "dev1", "command": "contacts"},
+        )
         check("command queued", r.status_code == 200 and r.json()["status"] == "queued")
 
         r = client.post(
@@ -169,16 +174,18 @@ def test_store_and_api() -> None:
         )
         check("raw file upload stored", r.status_code == 200, str(r.status_code))
 
-        cmds = client.get("/api/commands").json()["commands"]
+        cmds = client.get("/api/commands", headers=operator).json()["commands"]
         done = [c for c in cmds if c["status"] == "completed"]
         check("command marked completed by upload", len(done) == 1,
               str([(c["id"], c["status"]) for c in cmds]))
         check("completed command links its artifact", bool(done and done[0]["artifact_id"]))
 
-        arts = client.get("/api/artifacts").json()["artifacts"]
+        arts = client.get("/api/artifacts", headers=operator).json()["artifacts"]
         check("artifact listed", len(arts) == 1, str(len(arts)))
         if arts:
-            r = client.get(f"/api/artifacts/{arts[0]['id']}/download")
+            r = client.get(
+                f"/api/artifacts/{arts[0]['id']}/download", headers=operator
+            )
             check("artifact downloadable", r.status_code == 200 and b"Ali" in r.content)
 
         r = client.post("/panel.php", headers={"X-Auth-Token": "wrong"}, content=b"action=heartbeat")
@@ -188,7 +195,11 @@ def test_store_and_api() -> None:
         check("dashboard renders", r.status_code == 200 and "VexR" in r.text)
 
         r = client.get("/health")
-        check("health reports stats", "commands_completed" in r.json()["stats"])
+        check(
+            "health is public and terse",
+            r.status_code == 200 and r.json() == {"status": "ok"},
+            str(r.json()),
+        )
 
 
 def test_online_window() -> None:

@@ -700,7 +700,7 @@ async function loadCommands(){
 /* ── artifacts ───────────────────────────────────────── */
 const KIND_ICON = {
   contacts:'👤', sms:'💬', calllog:'📞', image:'🖼', applist:'📦',
-  archive:'🗜', text:'📄', other:'📎'
+  archive:'🗜', text:'📄', other:'📎', bundle:'📦'
 };
 
 async function loadArtifacts(){
