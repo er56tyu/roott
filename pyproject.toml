@@ -6,3 +6,17 @@ build-backend = "setuptools.build_meta"
 name = "vexr-lab-c2"
 version = "1.0.0"
 requires-python = ">=3.10"
+
+# Flat layout: several modules sit next to each other, so setuptools cannot
+# auto-discover them. List them explicitly or the build aborts with
+# "Multiple top-level modules discovered in a flat-layout".
+[tool.setuptools]
+py-modules = [
+    "bot",
+    "dashboard",
+    "fetch",
+    "protocol",
+    "replica_client",
+    "server",
+    "store",
+]
